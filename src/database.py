@@ -1,0 +1,125 @@
+"""SQLite persistence layer for item sightings and custom tracked items."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+from src.config import DB_PATH, DEFAULT_ITEMS
+
+
+@dataclass(frozen=True)
+class Sighting:
+    """Represents a logged detection of an everyday item."""
+
+    id: int
+    item_name: str
+    confidence: float
+    location_label: str
+    zone_position: str
+    bbox: list[float]
+    image_path: str | None
+    source: str
+    detected_at: str
+
+
+class Database:
+    """Manages SQLite storage for item sightings and user-defined item classes."""
+
+    def __init__(self, db_path: Path | str = DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+        self._seed_default_items()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sightings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_name TEXT NOT NULL,
+                    item_name_norm TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    location_label TEXT NOT NULL,
+                    zone_position TEXT NOT NULL,
+                    bbox_json TEXT NOT NULL,
+                    image_path TEXT,
+                    source TEXT NOT NULL,
+                    detected_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sightings_item_time
+                    ON sightings (item_name_norm, detected_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_sightings_time
+                    ON sightings (detected_at DESC);
+
+                CREATE TABLE IF NOT EXISTS tracked_items (
+                    name TEXT PRIMARY KEY,
+                    name_norm TEXT NOT NULL UNIQUE,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _seed_default_items(self) -> None:
+        with self._connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM tracked_items").fetchone()[0]
+            if count == 0:
+                now = _utc_now_iso()
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO tracked_items (name, name_norm, is_default, created_at)
+                    VALUES (?, ?, 1, ?)
+                    """,
+                    [(item, _normalize_name(item), now) for item in DEFAULT_ITEMS],
+                )
+
+    def get_tracked_items(self) -> list[str]:
+        """Return all configured item names in insertion order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT name FROM tracked_items ORDER BY is_default DESC, created_at ASC, name ASC"
+            ).fetchall()
+        return [row["name"] for row in rows]
+
+    def add_tracked_item(self, name: str) -> bool:
+        """Add a custom item class for zero-shot detection. Returns True if newly added."""
+        cleaned = " ".join(name.strip().split())
+        if not cleaned:
+            return False
+        norm = _normalize_name(cleaned)
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM tracked_items WHERE name_norm = ?", (norm,)
+            ).fetchone()
+            if existing:
+                return False
+            conn.execute(
+                """
+                INSERT INTO tracked_items (name, name_norm, is_default, created_at)
+                VALUES (?, ?, 0, ?)
+                """,
+                (cleaned, norm, _utc_now_iso()),
+            )
+        return True
+
+
+
+def _normalize_name(name: str) -> str:
+    return " ".join(name.strip().lower().split())
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
