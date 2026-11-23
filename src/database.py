@@ -115,6 +115,103 @@ class Database:
             )
         return True
 
+    def remove_tracked_item(self, name: str) -> bool:
+        """Remove an item from the tracked list. Returns True if a row was removed."""
+        norm = _normalize_name(name)
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM tracked_items WHERE name_norm = ?", (norm,)
+            )
+            return cur.rowcount > 0
+
+    def reset_tracked_items_to_defaults(self) -> None:
+        """Restore tracked items to the default everyday item list."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM tracked_items")
+            conn.executemany(
+                """
+                INSERT INTO tracked_items (name, name_norm, is_default, created_at)
+                VALUES (?, ?, 1, ?)
+                """,
+                [(item, _normalize_name(item), now) for item in DEFAULT_ITEMS],
+            )
+
+    def log_sighting(
+        self,
+        item_name: str,
+        confidence: float,
+        location_label: str,
+        zone_position: str,
+        bbox: Iterable[float],
+        image_path: str | None = None,
+        source: str = "upload",
+        detected_at: str | None = None,
+    ) -> int:
+        """Persist a single item detection event and return its row ID."""
+        cleaned_item = " ".join(item_name.strip().split())
+        timestamp = detected_at or _utc_now_iso()
+        bbox_list = [round(float(v), 2) for v in bbox]
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sightings (
+                    item_name,
+                    item_name_norm,
+                    confidence,
+                    location_label,
+                    zone_position,
+                    bbox_json,
+                    image_path,
+                    source,
+                    detected_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cleaned_item,
+                    _normalize_name(cleaned_item),
+                    float(confidence),
+                    location_label.strip() or "Unspecified Location",
+                    zone_position,
+                    json.dumps(bbox_list),
+                    image_path,
+                    source,
+                    timestamp,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_last_seen(self, item_name: str) -> Sighting | None:
+        """Return the most recent sighting for an exact normalized item name."""
+        norm = _normalize_name(item_name)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM sightings
+                WHERE item_name_norm = ?
+                ORDER BY detected_at DESC, id DESC
+                LIMIT 1
+                """,
+                (norm,),
+            ).fetchone()
+        return _row_to_sighting(row) if row else None
+
+    def get_item_history(self, item_name: str, limit: int = 20) -> list[Sighting]:
+        """Return recent sightings for a specific item, newest first."""
+        norm = _normalize_name(item_name)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sightings
+                WHERE item_name_norm = ?
+                ORDER BY detected_at DESC, id DESC
+                LIMIT ?
+                """,
+                (norm, limit),
+            ).fetchall()
+        return [_row_to_sighting(r) for r in rows]
+
 
 
 def _normalize_name(name: str) -> str:
@@ -123,3 +220,17 @@ def _normalize_name(name: str) -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _row_to_sighting(row: sqlite3.Row) -> Sighting:
+    return Sighting(
+        id=int(row["id"]),
+        item_name=str(row["item_name"]),
+        confidence=float(row["confidence"]),
+        location_label=str(row["location_label"]),
+        zone_position=str(row["zone_position"]),
+        bbox=json.loads(row["bbox_json"]),
+        image_path=row["image_path"],
+        source=str(row["source"]),
+        detected_at=str(row["detected_at"]),
+    )
