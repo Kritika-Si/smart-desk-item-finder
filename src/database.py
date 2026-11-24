@@ -212,6 +212,75 @@ class Database:
             ).fetchall()
         return [_row_to_sighting(r) for r in rows]
 
+    def get_all_latest_sightings(self) -> list[Sighting]:
+        """Return the latest sighting for every distinct item ever logged."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*
+                FROM sightings s
+                INNER JOIN (
+                    SELECT item_name_norm, MAX(id) AS max_id
+                    FROM sightings
+                    WHERE (item_name_norm, detected_at) IN (
+                        SELECT item_name_norm, MAX(detected_at)
+                        FROM sightings
+                        GROUP BY item_name_norm
+                    )
+                    GROUP BY item_name_norm
+                ) latest
+                ON s.id = latest.max_id
+                ORDER BY s.detected_at DESC, s.id DESC
+                """
+            ).fetchall()
+        return [_row_to_sighting(r) for r in rows]
+
+    def get_recent_sightings(self, limit: int = 100) -> list[Sighting]:
+        """Return the most recent sightings across all items."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sightings
+                ORDER BY detected_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_row_to_sighting(r) for r in rows]
+
+    def search_sightings(self, term: str, limit: int = 25) -> list[Sighting]:
+        """Substring search across item names and location labels."""
+        pattern = f"%{_normalize_name(term)}%"
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM sightings
+                WHERE item_name_norm LIKE ? OR LOWER(location_label) LIKE ?
+                ORDER BY detected_at DESC, id DESC
+                LIMIT ?
+                """,
+                (pattern, pattern, limit),
+            ).fetchall()
+        return [_row_to_sighting(r) for r in rows]
+
+    def get_known_item_names(self) -> list[str]:
+        """Return distinct item names seen in sightings plus all tracked items."""
+        with self._connect() as conn:
+            seen_rows = conn.execute(
+                "SELECT DISTINCT item_name FROM sightings"
+            ).fetchall()
+        tracked = self.get_tracked_items()
+        seen_by_norm = {_normalize_name(r["item_name"]): r["item_name"] for r in seen_rows}
+        merged: dict[str, str] = {_normalize_name(item): item for item in tracked}
+        for norm, original in seen_by_norm.items():
+            merged.setdefault(norm, original)
+        return list(merged.values())
+
+    def clear_history(self) -> int:
+        """Delete all logged sightings and return the number of deleted rows."""
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM sightings")
+            return cur.rowcount
 
 
 def _normalize_name(name: str) -> str:
