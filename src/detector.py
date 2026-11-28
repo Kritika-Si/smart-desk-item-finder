@@ -142,3 +142,95 @@ def save_snapshot(
     return out_path
 
 
+class ItemDetector:
+    """Runs YOLO-World zero-shot or standard YOLO11 object detection."""
+
+    def __init__(
+        self,
+        mode: str = "yolo_world",
+        model_name: str | None = None,
+        classes: Iterable[str] | None = None,
+    ) -> None:
+        self.mode = mode
+        if model_name:
+            self.model_name = model_name
+        else:
+            self.model_name = (
+                DEFAULT_WORLD_MODEL if mode == "yolo_world" else DEFAULT_STANDARD_MODEL
+            )
+        self._classes: list[str] = [c.strip() for c in (classes or []) if c.strip()]
+        self._model = None
+        self._configured_classes: tuple[str, ...] = ()
+
+    @property
+    def classes(self) -> list[str]:
+        return list(self._classes)
+
+    def set_classes(self, classes: Iterable[str]) -> None:
+        """Update target item names for zero-shot YOLO-World detection."""
+        cleaned = [c.strip() for c in classes if c and c.strip()]
+        self._classes = cleaned
+        if self._model is not None and self.mode == "yolo_world" and cleaned:
+            target = tuple(cleaned)
+            if target != self._configured_classes:
+                self._model.set_classes(cleaned)
+                self._configured_classes = target
+
+    def _ensure_model(self):
+        if self._model is None:
+            from ultralytics import YOLO
+
+            self._model = YOLO(self.model_name)
+        if self.mode == "yolo_world" and self._classes:
+            target = tuple(self._classes)
+            if target != self._configured_classes:
+                self._model.set_classes(self._classes)
+                self._configured_classes = target
+        return self._model
+
+    def detect(
+        self,
+        frame_bgr: np.ndarray,
+        confidence: float = DEFAULT_CONFIDENCE,
+        classes: Iterable[str] | None = None,
+        location_label: str | None = None,
+    ) -> tuple[list[Detection], np.ndarray]:
+        """Run detection on a BGR image and return detections plus an annotated frame."""
+        if classes is not None:
+            self.set_classes(classes)
+
+        model = self._ensure_model()
+        height, width = frame_bgr.shape[:2]
+        results = model.predict(source=frame_bgr, conf=confidence, verbose=False)
+
+        detections: list[Detection] = []
+        if results:
+            res = results[0]
+            names = res.names or {}
+            boxes = res.boxes
+            if boxes is not None and len(boxes) > 0:
+                xyxy_list = boxes.xyxy.cpu().tolist()
+                conf_list = boxes.conf.cpu().tolist()
+                cls_list = boxes.cls.cpu().tolist()
+
+                for xyxy, conf_val, cls_idx in zip(xyxy_list, conf_list, cls_list):
+                    idx_int = int(cls_idx)
+                    if isinstance(names, dict):
+                        label = str(names.get(idx_int, idx_int))
+                    else:
+                        label = str(names[idx_int]) if idx_int < len(names) else str(idx_int)
+
+                    bbox = [float(v) for v in xyxy[:4]]
+                    zone = compute_zone_position(bbox, width, height)
+                    detections.append(
+                        Detection(
+                            item_name=label,
+                            confidence=float(conf_val),
+                            bbox=bbox,
+                            zone_position=zone,
+                        )
+                    )
+
+        detections.sort(key=lambda d: d.confidence, reverse=True)
+        annotated = annotate_frame(frame_bgr, detections, location_label=location_label)
+        return detections, annotated
