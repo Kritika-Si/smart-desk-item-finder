@@ -247,7 +247,14 @@ class ItemQueryEngine:
                     if variant in norm_to_original and norm_to_original[variant] not in found:
                         found.append(norm_to_original[variant])
 
-
+            # Fuzzy match for minor spelling typos (e.g. 'wallte' -> 'wallet')
+            if not found and len(token) >= 3:
+                close = difflib.get_close_matches(
+                    token, list(norm_to_original.keys()), n=1, cutoff=0.75
+                )
+                for match in close:
+                    if norm_to_original[match] not in found:
+                        found.append(norm_to_original[match])
 
         if not found and tokens:
             found.append(" ".join(tokens))
