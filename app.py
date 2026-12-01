@@ -1,0 +1,243 @@
+"""Streamlit UI for the Smart Desk / Lost-Item Finder."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+from PIL import Image
+
+from src.config import (
+    DEFAULT_CONFIDENCE,
+    DEFAULT_LOCATIONS,
+    LIVE_LOG_COOLDOWN_SECONDS,
+)
+from src.database import Database, Sighting
+from src.detector import Detection, ItemDetector, save_snapshot
+from src.qa_engine import ItemQueryEngine, format_local_time, format_relative_time
+
+st.set_page_config(
+    page_title="Smart Desk / Lost-Item Finder",
+    page_icon="🔎",
+    layout="wide",
+)
+
+
+@st.cache_resource
+def get_database() -> Database:
+    """Create and cache a single Database instance."""
+    return Database()
+
+
+@st.cache_resource
+def get_detector(mode: str) -> ItemDetector:
+    """Load and cache the YOLO-World or YOLO11 detector."""
+    return ItemDetector(mode=mode)
+
+
+def pil_to_bgr(pil_image: Image.Image) -> np.ndarray:
+    """Convert a PIL image to an OpenCV BGR numpy array."""
+    rgb = np.array(pil_image.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def bgr_to_rgb(frame_bgr: np.ndarray) -> np.ndarray:
+    """Convert an OpenCV BGR numpy array to RGB for display."""
+    return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
+
+def log_detections(
+    db: Database,
+    detections: list[Detection],
+    annotated_bgr: np.ndarray,
+    location_label: str,
+    source: str,
+) -> list[int]:
+    """Save one annotated snapshot and persist all detections to SQLite."""
+    if not detections:
+        return []
+    snapshot_path = save_snapshot(annotated_bgr, prefix=source)
+    row_ids: list[int] = []
+    for det in detections:
+        row_id = db.log_sighting(
+            item_name=det.item_name,
+            confidence=det.confidence,
+            location_label=location_label,
+            zone_position=det.zone_position,
+            bbox=det.bbox,
+            image_path=str(snapshot_path),
+            source=source,
+        )
+        row_ids.append(row_id)
+    return row_ids
+
+
+def sightings_to_dataframe(sightings: list[Sighting]) -> pd.DataFrame:
+    """Convert Sighting records into a readable DataFrame."""
+    rows = [
+        {
+            "Item": s.item_name,
+            "Location": s.location_label,
+            "Frame Zone": s.zone_position,
+            "Confidence": f"{s.confidence:.0%}",
+            "When": format_relative_time(s.detected_at),
+            "Timestamp": format_local_time(s.detected_at),
+            "Source": s.source,
+        }
+        for s in sightings
+    ]
+    return pd.DataFrame(rows)
+
+
+def render_sidebar(db: Database) -> tuple[str, float, str, list[str]]:
+    """Render sidebar settings and custom item manager."""
+    st.sidebar.header("⚙️ Detector Settings")
+
+    mode_label = st.sidebar.radio(
+        "Detection Model",
+        options=["YOLO-World Zero-Shot (Custom Items)", "YOLO11 Standard (COCO)"],
+        index=0,
+        help="YOLO-World lets you detect any custom item name without retraining.",
+    )
+    mode = "yolo_world" if "YOLO-World" in mode_label else "yolo_standard"
+
+    confidence = st.sidebar.slider(
+        "Confidence Threshold",
+        min_value=0.10,
+        max_value=0.85,
+        value=DEFAULT_CONFIDENCE,
+        step=0.05,
+    )
+
+    st.sidebar.subheader("📍 Current Camera / Photo Location")
+    location_choice = st.sidebar.selectbox(
+        "Location Preset",
+        options=[*DEFAULT_LOCATIONS, "Custom..."],
+        index=0,
+    )
+    if location_choice == "Custom...":
+        location_label = st.sidebar.text_input(
+            "Custom Location Name",
+            value="Study Table",
+        ).strip() or "Study Table"
+    else:
+        location_label = location_choice
+
+    st.sidebar.divider()
+    st.sidebar.subheader("🏷️ Tracked Items (Zero-Shot)")
+
+    with st.sidebar.form("add_item_form", clear_on_submit=True):
+        new_item = st.text_input(
+            "Add custom item",
+            placeholder="e.g., earbuds, car keys, red mug",
+        )
+        submitted = st.form_submit_button("Add Item", use_container_width=True)
+        if submitted:
+            if db.add_tracked_item(new_item):
+                st.sidebar.success(f"Added '{new_item.strip()}'")
+            else:
+                st.sidebar.warning("Enter a new non-empty item name.")
+
+    tracked_items = db.get_tracked_items()
+    if tracked_items:
+        st.sidebar.caption(f"Active classes ({len(tracked_items)}):")
+        st.sidebar.write(", ".join(f"`{item}`" for item in tracked_items))
+
+        remove_choice = st.sidebar.selectbox(
+            "Remove an item",
+            options=["— select —", *tracked_items],
+            index=0,
+        )
+        col_rm, col_rst = st.sidebar.columns(2)
+        with col_rm:
+            if st.button("Remove", use_container_width=True) and remove_choice != "— select —":
+                db.remove_tracked_item(remove_choice)
+                st.rerun()
+        with col_rst:
+            if st.button("Reset Defaults", use_container_width=True):
+                db.reset_tracked_items_to_defaults()
+                st.rerun()
+
+    return mode, confidence, location_label, tracked_items
+
+
+def render_ask_tab(db: Database, qa: ItemQueryEngine) -> None:
+    """Render the natural-language 'Where did I leave my...?' tab."""
+    st.subheader("Ask Where You Left Something")
+    st.caption(
+        "Ask naturally (e.g., *\"Where did I leave my keys?\"*, *\"Have you seen my glasses?\"*, "
+        "or *\"What items are on the desk?\"*)."
+    )
+
+    if "ask_query" not in st.session_state:
+        st.session_state["ask_query"] = "Where did I leave my keys?"
+
+    quick_items = ["keys", "wallet", "glasses", "phone", "charger", "What items are on my desk?"]
+    chip_cols = st.columns(len(quick_items))
+    for idx, label in enumerate(quick_items):
+        btn_text = label if "?" in label else f"Find {label}"
+        if chip_cols[idx].button(btn_text, use_container_width=True, key=f"chip_{idx}"):
+            st.session_state["ask_query"] = (
+                label if "?" in label else f"Where did I leave my {label}?"
+            )
+
+    query_text = st.text_input(
+        "Your question",
+        key="ask_query",
+        placeholder="Where did I leave my keys?",
+    )
+
+    result = qa.answer(query_text)
+    st.markdown(result.answer_text)
+
+    if result.primary_sighting is not None:
+        primary = result.primary_sighting
+        col_info, col_img = st.columns([1, 1.4])
+        with col_info:
+            st.metric("Last Seen Location", primary.location_label)
+            st.metric("Frame Position", primary.zone_position)
+            st.metric("Last Seen", format_relative_time(primary.detected_at))
+            st.caption(
+                f"Exact time: `{format_local_time(primary.detected_at)}` | "
+                f"Confidence: `{primary.confidence:.0%}` | Source: `{primary.source}`"
+            )
+
+        with col_img:
+            if primary.image_path and Path(primary.image_path).exists():
+                st.image(
+                    primary.image_path,
+                    caption=f"Last snapshot of {primary.item_name} at {primary.location_label}",
+                    use_container_width=True,
+                )
+            else:
+                st.info("No snapshot image is saved on disk for this sighting.")
+
+        if len(result.sightings) > 1:
+            with st.expander("Matching Sighting History", expanded=False):
+                st.dataframe(
+                    sightings_to_dataframe(result.sightings),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+
+
+
+def main() -> None:
+    st.title("🔎 Smart Desk / Lost-Item Finder")
+    st.caption(
+        "Zero-shot everyday item detection with YOLO-World + SQLite memory + natural-language lookup."
+    )
+
+    db = get_database()
+    qa = ItemQueryEngine(db)
+    render_sidebar(db)
+    render_ask_tab(db, qa)
+
+
+if __name__ == "__main__":
+    main()
