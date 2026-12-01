@@ -225,6 +225,133 @@ def render_ask_tab(db: Database, qa: ItemQueryEngine) -> None:
                 )
 
 
+def render_scan_tab(
+    db: Database,
+    detector: ItemDetector,
+    confidence: float,
+    location_label: str,
+    tracked_items: list[str],
+) -> None:
+    """Render photo upload and camera snapshot detection tab."""
+    st.subheader("Scan a Photo or Camera Snapshot")
+    input_method = st.radio(
+        "Input Source",
+        options=["Upload Photo", "Take Camera Snapshot"],
+        horizontal=True,
+    )
+    save_to_db = st.checkbox("Log detected items to SQLite history", value=True)
+
+    pil_img: Image.Image | None = None
+    source_tag = "upload"
+
+    if input_method == "Upload Photo":
+        uploaded = st.file_uploader(
+            "Choose a desk/room photo",
+            type=["jpg", "jpeg", "png", "webp"],
+        )
+        if uploaded is not None:
+            pil_img = Image.open(uploaded)
+            source_tag = "upload"
+    else:
+        snap = st.camera_input("Capture a snapshot from your webcam")
+        if snap is not None:
+            pil_img = Image.open(snap)
+            source_tag = "camera_snapshot"
+
+    if pil_img is None:
+        st.info("Upload an image or take a camera snapshot to detect items.")
+        return
+
+    frame_bgr = pil_to_bgr(pil_img)
+
+    if st.button("Run Item Detection", type="primary"):
+        with st.spinner("Loading model and scanning frame..."):
+            detections, annotated_bgr = detector.detect(
+                frame_bgr,
+                confidence=confidence,
+                classes=tracked_items if detector.mode == "yolo_world" else None,
+                location_label=location_label,
+            )
+
+        col_orig, col_det = st.columns(2)
+        with col_orig:
+            st.image(pil_img, caption="Original Image", use_container_width=True)
+        with col_det:
+            st.image(
+                bgr_to_rgb(annotated_bgr),
+                caption=f"Detected ({len(detections)} item(s))",
+                use_container_width=True,
+            )
+
+        if detections:
+            if save_to_db:
+                log_detections(
+                    db=db,
+                    detections=detections,
+                    annotated_bgr=annotated_bgr,
+                    location_label=location_label,
+                    source=source_tag,
+                )
+                st.success(
+                    f"Logged {len(detections)} item(s) at **{location_label}** to memory!"
+                )
+            det_df = pd.DataFrame(
+                [
+                    {
+                        "Item": d.item_name,
+                        "Confidence": f"{d.confidence:.0%}",
+                        "Frame Position": d.zone_position,
+                        "Location": location_label,
+                    }
+                    for d in detections
+                ]
+            )
+            st.dataframe(det_df, use_container_width=True, hide_index=True)
+        else:
+            st.warning(
+                "No tracked items detected above the confidence threshold. "
+                "Try lowering the confidence slider or adding a custom item name in the sidebar."
+            )
+
+
+def render_history_tab(db: Database) -> None:
+    """Render latest-per-item summary and full searchable timeline."""
+    st.subheader("Tracked Inventory & Sighting Timeline")
+
+    latest = db.get_all_latest_sightings()
+    if latest:
+        st.markdown("#### Latest Sighting Per Item")
+        st.dataframe(
+            sightings_to_dataframe(latest),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No sightings recorded yet.")
+
+    st.divider()
+    col_search, col_clear = st.columns([3, 1])
+    with col_search:
+        filter_text = st.text_input(
+            "Filter history by item or location",
+            placeholder="e.g., keys or Office Desk",
+        )
+    with col_clear:
+        st.write("")
+        st.write("")
+        if st.button("Clear All History", use_container_width=True):
+            deleted = db.clear_history()
+            st.success(f"Cleared {deleted} sighting(s).")
+            st.rerun()
+
+    records = db.search_sightings(filter_text, limit=100) if filter_text.strip() else db.get_recent_sightings(limit=100)
+    if records:
+        st.markdown(f"#### Recent Sightings ({len(records)})")
+        st.dataframe(
+            sightings_to_dataframe(records),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 
 def main() -> None:
@@ -235,8 +362,31 @@ def main() -> None:
 
     db = get_database()
     qa = ItemQueryEngine(db)
-    render_sidebar(db)
-    render_ask_tab(db, qa)
+    mode, confidence, location_label, tracked_items = render_sidebar(db)
+    detector = get_detector(mode)
+    if mode == "yolo_world":
+        detector.set_classes(tracked_items)
+
+    tab_ask, tab_scan, tab_live, tab_history = st.tabs(
+        [
+            "🔍 Ask / Find Item",
+            "📸 Scan Photo / Camera",
+            "🎥 Live Webcam",
+            "📋 Inventory & History",
+        ]
+    )
+
+    with tab_ask:
+        render_ask_tab(db, qa)
+
+    with tab_scan:
+        render_scan_tab(db, detector, confidence, location_label, tracked_items)
+
+    with tab_live:
+        render_webcam_tab(db, detector, confidence, location_label, tracked_items)
+
+    with tab_history:
+        render_history_tab(db)
 
 
 if __name__ == "__main__":
