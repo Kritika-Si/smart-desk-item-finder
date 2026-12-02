@@ -314,6 +314,102 @@ def render_scan_tab(
             )
 
 
+def render_webcam_tab(
+    db: Database,
+    detector: ItemDetector,
+    confidence: float,
+    location_label: str,
+    tracked_items: list[str],
+) -> None:
+    """Render live OpenCV webcam monitoring with cooldown-based SQLite logging."""
+    st.subheader("Live Webcam Desk Monitor")
+    st.caption(
+        "Streams frames from your local webcam, draws live bounding boxes, and logs items "
+        "once per cooldown window so the database stays clean."
+    )
+
+    col_cam, col_cd, col_toggle = st.columns([1, 1.2, 1])
+    with col_cam:
+        camera_index = int(st.number_input("Camera Index", min_value=0, max_value=5, value=0))
+    with col_cd:
+        cooldown_sec = int(
+            st.slider(
+                "Logging Cooldown (seconds)",
+                min_value=3,
+                max_value=60,
+                value=LIVE_LOG_COOLDOWN_SECONDS,
+            )
+        )
+    with col_toggle:
+        st.write("")
+        run_live = st.toggle("Enable Live Webcam", value=False)
+
+    frame_placeholder = st.empty()
+    status_placeholder = st.empty()
+
+    if not run_live:
+        st.info("Toggle **Enable Live Webcam** above to start continuous detection.")
+        return
+
+    cap = cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        cap.release()
+        st.error(
+            f"Could not open webcam at index `{camera_index}`. "
+            "Check that a camera is connected and not in use by another app, "
+            "or use the **Scan Photo / Camera** tab instead."
+        )
+        return
+
+    last_logged_at: dict[tuple[str, str], float] = {}
+    try:
+        while run_live:
+            ok, frame_bgr = cap.read()
+            if not ok:
+                status_placeholder.warning("Failed to read frame from webcam.")
+                break
+
+            detections, annotated_bgr = detector.detect(
+                frame_bgr,
+                confidence=confidence,
+                classes=tracked_items if detector.mode == "yolo_world" else None,
+                location_label=location_label,
+            )
+
+            now = time.monotonic()
+            to_log: list[Detection] = []
+            for det in detections:
+                key = (det.item_name.lower(), location_label.lower())
+                prev_t = last_logged_at.get(key, -1e9)
+                if now - prev_t >= cooldown_sec:
+                    to_log.append(det)
+                    last_logged_at[key] = now
+
+            if to_log:
+                log_detections(
+                    db=db,
+                    detections=to_log,
+                    annotated_bgr=annotated_bgr,
+                    location_label=location_label,
+                    source="webcam_live",
+                )
+
+            frame_placeholder.image(
+                bgr_to_rgb(annotated_bgr),
+                caption=f"Live feed — {location_label} ({len(detections)} detected)",
+                use_container_width=True,
+            )
+            if detections:
+                summary = ", ".join(f"{d.item_name} ({d.confidence:.0%})" for d in detections)
+                status_placeholder.success(f"Seeing: {summary}")
+            else:
+                status_placeholder.info("Scanning... no tracked items in view.")
+
+            time.sleep(0.05)
+    finally:
+        cap.release()
+
+
 def render_history_tab(db: Database) -> None:
     """Render latest-per-item summary and full searchable timeline."""
     st.subheader("Tracked Inventory & Sighting Timeline")
